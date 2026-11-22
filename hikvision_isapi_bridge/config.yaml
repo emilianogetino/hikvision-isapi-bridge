@@ -1,0 +1,106 @@
+# ==============================================================================
+# Manifiesto del complemento local para Home Assistant OS
+# Puente ISAPI (subscribeEvent + AcsEvent) -> MQTT Discovery para Hikvision
+# ==============================================================================
+name: "Hikvision ISAPI Puertas MQTT"
+version: "1.0.1"
+slug: "hikvision_isapi_bridge"
+description: "Estado instantaneo de puertas y cerraduras Hikvision via ISAPI subscribeEvent con resincronizacion exacta por AcsEvent hacia MQTT"
+arch:
+  - amd64
+  - aarch64
+  - armv7
+  - armhf
+  - i386
+init: false
+startup: application
+boot: auto
+
+options:
+  # --- Conexion al videoportero (ISAPI) ---
+  doorbell_host: "192.168.1.100"
+  doorbell_port: 80
+  doorbell_use_https: false
+  doorbell_user: "admin"
+  doorbell_password: ""
+
+  # --- Conexion al broker MQTT ---
+  mqtt_host: "core-mosquitto"
+  mqtt_port: 1883
+  mqtt_user: ""
+  mqtt_password: ""
+  base_topic: "hikvision_isapi"
+  discovery_prefix: "homeassistant"
+
+  # --- Integracion de dispositivo en Home Assistant ---
+  # "auto"       = calcula el mismo identifier ASCII que el add-on de pergolafabio
+  # "standalone" = crea un dispositivo propio separado
+  # "<valor>"    = usa el identificador manual indicado
+  device_identifier: "auto"
+  # "auto" lee <deviceName> del portero
+  device_name: "auto"
+
+  # --- Tiempos y Watchdog ---
+  # Latido de subscribeEvent (1..30 s). Con 5 s el portero libera sesion en ~15 s.
+  heartbeat_sec: 5
+  # 0 = automatico (heartbeat_sec * 3 + 3). Con heartbeat=5 espera 18 s.
+  reconnect_delay_sec: 0
+  max_reconnect_delay_sec: 60
+  # Resincronizacion periodica opcional en segundos (0 = desactivada, solo arranque/reconexion)
+  resync_interval_sec: 0
+  # Verificacion real de doorNo por AcsEvent al llegar un evento (evita bug doorNo=1 en V3.9.0)
+  verify_door_via_acsevent: "always"
+  # Tiempo (segundos) para bajar el sensor de excepcion (92/216) si no llega cierre (26); 0 = solo al cerrar
+  exception_reset_sec: 30
+  log_level: "info"
+
+  # --- Lista parametrizable de puertas / entradas (1..N) ---
+  # Si name es "auto" o esta vacio, se lee <doorName> desde /ISAPI/AccessControl/Door/param/{door_no}
+  doors:
+    - door_no: 1
+      name: "auto"
+      enable_door_sensor: true
+      invert_logic: false
+      device_class: "door"
+      icon: ""
+      enable_lock_sensor: false
+      enable_exception_sensor: false
+    - door_no: 2
+      name: "auto"
+      enable_door_sensor: false
+      invert_logic: false
+      device_class: "garage_door"
+      icon: "mdi:gate"
+      enable_lock_sensor: true
+      enable_exception_sensor: false
+
+schema:
+  doorbell_host: str
+  doorbell_port: port
+  doorbell_use_https: bool
+  doorbell_user: str
+  doorbell_password: password
+  mqtt_host: str
+  mqtt_port: port
+  mqtt_user: str?
+  mqtt_password: password?
+  base_topic: str
+  discovery_prefix: str
+  device_identifier: str
+  device_name: str
+  heartbeat_sec: int(1,30)
+  reconnect_delay_sec: int(0,300)
+  max_reconnect_delay_sec: int(10,600)
+  resync_interval_sec: int(0,86400)
+  verify_door_via_acsevent: list(always|auto|never)
+  exception_reset_sec: int(0,3600)
+  log_level: list(debug|info|warning|error)
+  doors:
+    - door_no: int(1,8)
+      name: str?
+      enable_door_sensor: bool
+      invert_logic: bool
+      device_class: list(door|garage_door|opening|window|safety|tamper|problem|none)
+      icon: str?
+      enable_lock_sensor: bool
+      enable_exception_sensor: bool

@@ -1,0 +1,4 @@
+# Metadatos del repositorio de complementos de Home Assistant
+name: "Hikvision ISAPI Door Status MQTT (As-Is)"
+url: "https://github.com/emilianogetino/hikvision-isapi-bridge"
+maintainer: "emilianogetino"

@@ -1,0 +1,65 @@
+# Textos y descripciones mostrados directamente bajo cada campo en Configuracion de HA
+configuration:
+  doorbell_host:
+    name: Dirección IP del portero
+    description: IP local o nombre de host del videoportero Hikvision (ej. 172.16.100.254).
+  doorbell_port:
+    name: Puerto ISAPI del portero
+    description: Puerto HTTP (80) o HTTPS (443) de la interfaz web/ISAPI del portero.
+  doorbell_use_https:
+    name: Usar HTTPS con el portero
+    description: Actívalo solo si tu portero exige conexión cifrada HTTPS.
+  doorbell_user:
+    name: Usuario del portero
+    description: Usuario administrador del portero para autenticación Digest (habitualmente admin).
+  doorbell_password:
+    name: Contraseña del portero
+    description: Contraseña de acceso ISAPI. Si devuelve error 401 el complemento se detiene para no bloquear la cuenta.
+  mqtt_host:
+    name: Servidor MQTT (Broker)
+    description: IP o host de tu broker Mosquitto (ej. 172.26.1.100 o core-mosquitto).
+  mqtt_port:
+    name: Puerto MQTT
+    description: Puerto del broker MQTT (por defecto 1883).
+  mqtt_user:
+    name: Usuario MQTT
+    description: Usuario configurado en Mosquitto (dejar vacío si no requiere autenticación).
+  mqtt_password:
+    name: Contraseña MQTT
+    description: Contraseña del usuario MQTT.
+  base_topic:
+    name: Tópico base MQTT
+    description: Prefijo donde se publican los estados, atributos y disponibilidad (ej. hikvision_isapi).
+  discovery_prefix:
+    name: Prefijo de MQTT Discovery
+    description: Prefijo de autodescubrimiento de Home Assistant (por defecto homeassistant).
+  device_identifier:
+    name: Identificador de dispositivo en HA
+    description: "'auto' acopla las entidades dentro del dispositivo existente de pergolafabio (usando el nº de serie en ASCII); 'standalone' crea un dispositivo propio; o escribe un ID manual."
+  device_name:
+    name: Nombre del dispositivo
+    description: "'auto' lee el nombre configurado en el portero o usa el texto personalizado que indiques."
+  heartbeat_sec:
+    name: Latido del stream (segundos)
+    description: Frecuencia de heartBeat de subscribeEvent (1-30 s). Recomendado 5 s (el portero libera sesiones cortadas en ~3 x latido).
+  reconnect_delay_sec:
+    name: Pausa de reconexión (segundos)
+    description: Espera tras un corte antes de reconectar. 0 = automático (latido x 3 + 3 s) para evitar 'Device hardware error'.
+  max_reconnect_delay_sec:
+    name: Pausa máxima de reconexión (segundos)
+    description: Límite superior del retroceso progresivo si el portero permanece apagado o sin red.
+  resync_interval_sec:
+    name: Resincronización periódica (segundos)
+    description: Consulta de respaldo opcional a AcsEvent (0 = desactivada, solo sincroniza al arrancar, reconectar o iniciar HA).
+  verify_door_via_acsevent:
+    name: Verificar puerta real por AcsEvent
+    description: "'always' confirma cada evento con AcsEvent (corrige el bug doorNo=1 de firmware V3.9.0); 'auto' solo con varias puertas; 'never' usa el valor directo del stream."
+  exception_reset_sec:
+    name: Rearme de alerta (segundos)
+    description: Segundos tras los que vuelve a OFF el sensor de alerta (códigos 92/216) si no llega cierre de puerta. 0 = solo al cerrar.
+  log_level:
+    name: Nivel de registro (Log)
+    description: Nivel de detalle en la pestaña Registro (info para uso normal, debug para diagnosticar eventos).
+  doors:
+    name: Puertas y entradas configuradas
+    description: "Lista de puertas (door_no 1..8). name='auto' lee el nombre del portero; enable_door_sensor crea el contacto magnético (AIN); invert_logic invierte Abierta/Cerrada; device_class define icono dinámico; icon es opcional (dejar vacío usa el de device_class); enable_lock_sensor crea un sensor de lectura del relé (no botón); enable_exception_sensor crea alerta por apertura anómala."

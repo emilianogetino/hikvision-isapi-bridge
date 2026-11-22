@@ -1,0 +1,93 @@
+# Inline help texts displayed in Home Assistant Add-on Configuration tab
+configuration:
+  doorbell_host:
+    name: Intercom IP Address
+    description: Local IP address of your Hikvision door station (e.g. 192.168.1.100).
+  doorbell_port:
+    name: ISAPI Port
+    description: HTTP/HTTPS port of the intercom (usually 80 for HTTP or 443 for HTTPS).
+  doorbell_use_https:
+    name: Use HTTPS
+    description: Enable only if your intercom requires HTTPS on the configured port.
+  doorbell_user:
+    name: ISAPI Username
+    description: Administrator username for ISAPI access (usually admin).
+  doorbell_password:
+    name: ISAPI Password
+    description: Intercom password (stops on HTTP 401 to avoid locking the account).
+  mqtt_host:
+    name: MQTT Broker Host
+    description: Hostname or IP of your MQTT broker (e.g. core-mosquitto).
+  mqtt_port:
+    name: MQTT Port
+    description: TCP port of your MQTT broker (default 1883).
+  mqtt_user:
+    name: MQTT Username
+    description: Broker username (leave empty if anonymous access is allowed).
+  mqtt_password:
+    name: MQTT Password
+    description: Broker password.
+  base_topic:
+    name: MQTT Base Topic
+    description: Prefix for state and availability topics published by this add-on.
+  discovery_prefix:
+    name: MQTT Discovery Prefix
+    description: Prefix monitored by Home Assistant for MQTT Discovery (default homeassistant).
+  device_identifier:
+    name: HA Device Identifier
+    description: Use "auto" to merge entities into the existing pergolafabio add-on device, "standalone" for a separate device, or a custom ID.
+  device_name:
+    name: Device Name
+    description: Use "auto" to read the intercom name via ISAPI or enter a custom name.
+  heartbeat_sec:
+    name: Heartbeat Interval (seconds)
+    description: subscribeEvent heartBeat interval (1-30 s). Recommended 5 s (~15 s session release after drops).
+  reconnect_delay_sec:
+    name: Reconnect Delay (seconds)
+    description: Set 0 for automatic calculation (heartbeat * 3 + 3 s) to avoid Device hardware error.
+  max_reconnect_delay_sec:
+    name: Max Reconnect Delay (seconds)
+    description: Upper backoff limit when the intercom is unreachable.
+  resync_interval_sec:
+    name: Periodic AcsEvent Resync (seconds)
+    description: Set 0 to disable polling (syncs only on startup, reconnect, and HA restart).
+  verify_door_via_acsevent:
+    name: Verify doorNo via AcsEvent
+    description: Firmware V3.9.0 tags all subscribeEvent messages as doorNo 1. "always" confirms the real door via AcsEvent (~50 ms).
+  initial_state_if_no_history:
+    name: Fallback State Without History
+    description: Initial state if AcsEvent has no 25/26 records yet (unknown, closed, or open).
+  exception_reset_sec:
+    name: Alert Auto-Reset (seconds)
+    description: Seconds before clearing the exception sensor (92/216) if no door-closed event arrives (0 = clear only on close).
+  log_level:
+    name: Log Level
+    description: Use "info" for normal operation or "debug" for verbose stream diagnostics.
+  doors:
+    name: Doors / Inputs to Monitor
+    description: Add each door (1-8) you want to expose as binary sensors in Home Assistant.
+    fields:
+      door_no:
+        name: Door Number
+        description: Door index on the intercom (1 = AIN1/Output1, 2 = AIN2/Output2).
+      name:
+        name: Door Name
+        description: Use "auto" (or leave empty) to fetch the configured door name from the intercom.
+      enable_door_sensor:
+        name: Door Contact Sensor (AIN)
+        description: Enable real-time open/closed binary sensor (minor events 25/26).
+      invert_logic:
+        name: Invert Open/Closed Logic
+        description: Enable if your magnetic contact reports inverted states.
+      device_class:
+        name: Device Class
+        description: Controls Home Assistant state labels and dynamic open/closed icons.
+      custom_icon:
+        name: Custom MDI Icon (optional)
+        description: Leave empty to keep dynamic device_class icons, or enter a fixed icon (e.g. mdi:gate).
+      enable_lock_sensor:
+        name: Lock Relay Sensor (read-only)
+        description: Exposes relay activation events (minor 21/22) as a read-only binary sensor.
+      enable_exception_sensor:
+        name: Exception / Alert Sensor
+        description: Triggers on minor events 92 or 216 (forced opening / door left open).
