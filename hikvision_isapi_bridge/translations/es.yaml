@@ -2,7 +2,7 @@
 configuration:
   doorbell_host:
     name: Dirección IP del portero
-    description: IP local o nombre de host del videoportero Hikvision (ej. 172.16.100.254).
+    description: IP local o nombre de host del videoportero Hikvision (ej. 192.168.1.100).
   doorbell_port:
     name: Puerto ISAPI del portero
     description: Puerto HTTP (80) o HTTPS (443) de la interfaz web/ISAPI del portero.
@@ -14,10 +14,10 @@ configuration:
     description: Usuario administrador del portero para autenticación Digest (habitualmente admin).
   doorbell_password:
     name: Contraseña del portero
-    description: Contraseña de acceso ISAPI. Si devuelve error 401 el complemento se detiene para no bloquear la cuenta.
+    description: Contraseña de acceso ISAPI. Si devuelve error 401 marca offline y espera con retroceso progresivo (60 s → 180 s → 300 s) para evitar bloqueo de cuenta y reconectar automáticamente.
   mqtt_host:
     name: Servidor MQTT (Broker)
-    description: IP o host de tu broker Mosquitto (ej. 172.26.1.100 o core-mosquitto).
+    description: IP o host de tu broker Mosquitto (ej. core-mosquitto o la IP de tu servidor MQTT).
   mqtt_port:
     name: Puerto MQTT
     description: Puerto del broker MQTT (por defecto 1883).

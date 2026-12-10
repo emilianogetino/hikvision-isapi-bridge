@@ -14,7 +14,7 @@ configuration:
     description: Administrator username for ISAPI access (usually admin).
   doorbell_password:
     name: ISAPI Password
-    description: Intercom password (stops on HTTP 401 to avoid locking the account).
+    description: Intercom password (on HTTP 401 marks offline and retries with safe 60 s -> 180 s -> 300 s backoff to prevent account lockout).
   mqtt_host:
     name: MQTT Broker Host
     description: Hostname or IP of your MQTT broker (e.g. core-mosquitto).
