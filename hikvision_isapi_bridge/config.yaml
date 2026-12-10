@@ -3,7 +3,7 @@
 # Puente ISAPI (subscribeEvent + AcsEvent) -> MQTT Discovery para Hikvision
 # ==============================================================================
 name: "Hikvision ISAPI Puertas MQTT"
-version: "1.0.1"
+version: "1.0.2"
 slug: "hikvision_isapi_bridge"
 description: "Estado instantaneo de puertas y cerraduras Hikvision via ISAPI subscribeEvent con resincronizacion exacta por AcsEvent hacia MQTT"
 arch:

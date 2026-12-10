@@ -53,6 +53,8 @@ RECONNECT_CFG = int(CFG.get("reconnect_delay_sec", 0))
 # Regla medida en firmware V3.9.0: libera sesion a los ~3 * heartbeat; sumamos 3 s de margen
 BASE_RECONNECT_DELAY = RECONNECT_CFG if RECONNECT_CFG > 0 else (HEARTBEAT_SEC * 3 + 3)
 MAX_RECONNECT_DELAY = max(int(CFG.get("max_reconnect_delay_sec", 60)), BASE_RECONNECT_DELAY)
+# Backoff largo especifico para HTTP 401 (evita bloqueo de cuenta en Hikvision y el bucle del Watchdog)
+AUTH_BACKOFF_STEPS = (60, 180, 300)
 RESYNC_INTERVAL_SEC = int(CFG.get("resync_interval_sec", 0))
 VERIFY_MODE = CFG.get("verify_door_via_acsevent", "always")
 EXCEPTION_RESET_SEC = int(CFG.get("exception_reset_sec", 30))
@@ -115,6 +117,19 @@ def xml_find_text(root, tag_name, default=""):
     return default
 
 
+def build_401_detail(resp):
+    """Resume de forma segura la respuesta HTTP 401 del portero sin exponer credenciales."""
+    detail = ""
+    try:
+        raw = (resp.text or "").strip()
+        if raw:
+            compact = re.sub(r"\s+", " ", raw)
+            detail = f" [{compact[:160]}]"
+    except Exception:
+        pass
+    return f"Credenciales rechazadas o sesion rechazada por el portero (HTTP 401){detail}"
+
+
 def isapi_get_xml(path, timeout=10):
     """Realiza una consulta GET ISAPI con Digest Auth y devuelve el arbol XML."""
     url = f"{BASE_URL}{path}"
@@ -126,7 +141,7 @@ def isapi_get_xml(path, timeout=10):
         headers={"Connection": "close"},
     )
     if r.status_code == 401:
-        raise PermissionError("Credenciales rechazadas por el portero (HTTP 401)")
+        raise PermissionError(build_401_detail(r))
     r.raise_for_status()
     return ET.fromstring(r.text)
 
@@ -141,33 +156,30 @@ def load_device_and_doors_info():
     sw_ver = ""
     hw_ver = ""
 
-    try:
-        root = isapi_get_xml("/ISAPI/System/deviceInfo")
-        dev_name = xml_find_text(root, "deviceName", dev_name)
-        model = xml_find_text(root, "model", model)
-        serial = xml_find_text(root, "serialNumber", "")
-        sw_ver = xml_find_text(root, "firmwareVersion", "")
-        hw_ver = xml_find_text(root, "hardwareVersion", "")
-        log.info(
-            "Portero detectado: nombre='%s', modelo='%s', fw='%s', serie='%s'",
-            dev_name,
-            model,
-            sw_ver,
-            serial,
-        )
-    except PermissionError:
-        raise
-    except Exception as err:
-        log.warning("No se pudo leer /ISAPI/System/deviceInfo: %s", err)
+    # Dejar propagar errores de red/401 para que el arranque espere al portero real
+    # y no publique entidades MQTT duplicadas con identificador/serial erroneo.
+    root = isapi_get_xml("/ISAPI/System/deviceInfo")
+    dev_name = xml_find_text(root, "deviceName", dev_name)
+    model = xml_find_text(root, "model", model)
+    serial = xml_find_text(root, "serialNumber", "")
+    sw_ver = xml_find_text(root, "firmwareVersion", "")
+    hw_ver = xml_find_text(root, "hardwareVersion", "")
+    log.info(
+        "Portero detectado: nombre='%s', modelo='%s', fw='%s', serie='%s'",
+        dev_name,
+        model,
+        sw_ver,
+        serial,
+    )
 
     # Resolver el identifier del dispositivo en Home Assistant
     if DEVICE_ID_CFG.lower() == "auto" and serial:
         # Formato identico al add-on de pergolafabio: cada caracter ASCII a decimal
         resolved_id = "".join(str(ord(ch)) for ch in serial)
         log.info("Modo device_identifier=auto: acoplado a identifier ASCII (%s digitos)", len(resolved_id))
-    elif DEVICE_ID_CFG.lower() == "standalone" or not DEVICE_ID_CFG:
+    elif DEVICE_ID_CFG.lower() in ("auto", "standalone", ""):
         resolved_id = f"hikvision_isapi_{slugify(serial or DOORBELL_HOST)}"
-        log.info("Modo standalone: creando dispositivo independiente '%s'", resolved_id)
+        log.info("Modo standalone/fallback: creando dispositivo independiente '%s'", resolved_id)
     else:
         resolved_id = DEVICE_ID_CFG
         log.info("Usando device_identifier manual: '%s'", resolved_id)
@@ -207,7 +219,7 @@ def load_device_and_doors_info():
                     log.info("Puerta %s: nombre leido del portero -> '%s'", door_no, resolved_door_name)
                 else:
                     resolved_door_name = f"Puerta {door_no}"
-            except PermissionError:
+            except (PermissionError, requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 raise
             except Exception as err:
                 log.warning("No se pudo leer Door/param/%s (%s); usando nombre generico.", door_no, err)
@@ -408,7 +420,7 @@ def query_acsevent_page(minor_code, position=0, max_results=30):
         headers={"Connection": "close"},
     )
     if r.status_code == 401:
-        raise PermissionError("Credenciales rechazadas por el portero (HTTP 401)")
+        raise PermissionError(build_401_detail(r))
     r.raise_for_status()
     return r.json().get("AcsEvent", {})
 
@@ -566,6 +578,14 @@ def on_mqtt_connect(client, _userdata, _flags, reason_code, _properties):
         log.error("Error al conectar con el broker MQTT (codigo=%s)", reason_code)
 
 
+def sync_all_doors_safe(client, reason="background"):
+    """Envuelve sync_all_doors para hilos en segundo plano sin lanzar excepciones no controladas."""
+    try:
+        sync_all_doors(client, reason=reason)
+    except PermissionError as err:
+        log.warning("Resincronizacion AcsEvent (%s) rechazada con 401: %s", reason, err)
+
+
 def on_mqtt_message(client, _userdata, msg):
     """Si Home Assistant arranca o recarga MQTT, reenvia Discovery y resincroniza."""
     payload = msg.payload.decode("utf-8", errors="ignore").strip()
@@ -573,7 +593,7 @@ def on_mqtt_message(client, _userdata, msg):
         log.info("Home Assistant online: reenviando Discovery y sincronizando puertas...")
         publish_discovery(client)
         threading.Thread(
-            target=sync_all_doors,
+            target=sync_all_doors_safe,
             args=(client, "ha_startup"),
             daemon=True,
         ).start()
@@ -643,7 +663,7 @@ def run_periodic_resync(client):
         sleep_interruptible(RESYNC_INTERVAL_SEC)
         if running and stream_online:
             log.info("Ejecutando resincronizacion periodica AcsEvent...")
-            sync_all_doors(client, reason="periodica")
+            sync_all_doors_safe(client, reason="periodica")
 
 
 def run_subscribe_loop(client):
@@ -658,9 +678,12 @@ def run_subscribe_loop(client):
     ).encode("utf-8")
     read_timeout = HEARTBEAT_SEC * 3 + 4
     current_backoff = BASE_RECONNECT_DELAY
+    auth_attempts = 0
 
     while running:
         resp = None
+        auth_error = False
+        auth_wait_sec = AUTH_BACKOFF_STEPS[0]
         try:
             log.info(
                 "Abriendo subscribeEvent en %s (heartbeat=%ss, timeout=%ss)...",
@@ -681,9 +704,9 @@ def run_subscribe_loop(client):
                 active_response = resp
 
             if resp.status_code == 401:
-                log.error("Error 401: credenciales incorrectas. Deteniendo para evitar bloqueo de cuenta.")
-                publish_availability(client, False)
-                sys.exit(1)
+                # No terminar el proceso con sys.exit(1): el Watchdog del Supervisor lo reiniciaria
+                # en bucle rapido y acabaria dejandolo en estado 'error' permanente.
+                raise PermissionError(build_401_detail(resp))
 
             if resp.status_code != 200:
                 log.warning("HTTP %s al abrir subscribeEvent: %s", resp.status_code, resp.text[:200])
@@ -744,15 +767,22 @@ def run_subscribe_loop(client):
                         handle_stream_json(client, parsed)
                         # Conexion confirmada sana: reiniciar backoff al valor base
                         current_backoff = BASE_RECONNECT_DELAY
+                        auth_attempts = 0
                     except json.JSONDecodeError as err:
                         log.debug("Bloque JSON parcial ignorado: %s", err)
                 elif len(buf) > 500:
                     collecting = False
                     buf = []
 
-        except PermissionError:
-            publish_availability(client, False)
-            sys.exit(1)
+        except PermissionError as err:
+            auth_error = True
+            auth_wait_sec = AUTH_BACKOFF_STEPS[min(auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
+            auth_attempts += 1
+            log.error(
+                "%s. Esperando %ss antes de reintentar (evita bloqueo de cuenta y parada definitiva del complemento).",
+                err,
+                auth_wait_sec,
+            )
         except requests.exceptions.ReadTimeout:
             log.warning("Watchdog: sin heartBeat tras %ss. Forzando reconexion...", read_timeout)
         except Exception as err:
@@ -769,9 +799,13 @@ def run_subscribe_loop(client):
 
         if running:
             publish_availability(client, False)
-            log.info("Esperando %ss a que el portero libere la sesion...", current_backoff)
-            sleep_interruptible(current_backoff)
-            current_backoff = min(current_backoff + 5, MAX_RECONNECT_DELAY)
+            if auth_error:
+                sleep_interruptible(auth_wait_sec)
+            else:
+                auth_attempts = 0
+                log.info("Esperando %ss a que el portero libere la sesion...", current_backoff)
+                sleep_interruptible(current_backoff)
+                current_backoff = min(current_backoff + 5, MAX_RECONNECT_DELAY)
 
 
 def main():
@@ -789,11 +823,36 @@ def main():
         VERIFY_MODE,
     )
 
-    try:
-        load_device_and_doors_info()
-    except PermissionError as err:
-        log.error("%s. Saliendo sin reintentar.", err)
-        sys.exit(1)
+    # Esperar hasta leer deviceInfo y nombres reales del portero para evitar entidades MQTT duplicadas
+    # y permitir recuperacion automatica si HA arranca antes que el portero o tras un 401 transitorio.
+    init_backoff = BASE_RECONNECT_DELAY
+    init_auth_attempts = 0
+    while running:
+        try:
+            load_device_and_doors_info()
+            break
+        except PermissionError as err:
+            wait_s = AUTH_BACKOFF_STEPS[min(init_auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
+            init_auth_attempts += 1
+            log.error(
+                "%s. Esperando %ss antes de reintentar arranque (evita bloqueo de cuenta y bucle del Supervisor).",
+                err,
+                wait_s,
+            )
+            sleep_interruptible(wait_s)
+        except Exception as err:
+            init_auth_attempts = 0
+            log.warning(
+                "Portero no accesible durante el arranque (%s). Reintentando en %ss...",
+                err,
+                init_backoff,
+            )
+            sleep_interruptible(init_backoff)
+            init_backoff = min(init_backoff + 5, MAX_RECONNECT_DELAY)
+
+    if not running:
+        log.info("Puente detenido antes de completar la conexion inicial.")
+        return
 
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
@@ -816,7 +875,7 @@ def main():
 
     try:
         # Sincronizacion inicial inmediata por AcsEvent antes de abrir subscribeEvent
-        sync_all_doors(client, reason="arranque")
+        sync_all_doors_safe(client, reason="arranque")
         run_subscribe_loop(client)
     finally:
         publish_availability(client, False)

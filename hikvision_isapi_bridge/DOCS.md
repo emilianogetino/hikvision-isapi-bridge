@@ -14,7 +14,7 @@ Complemento local para videoporteros Hikvision con firmware restrictivo (como `D
 | Parámetro | Descripción |
 | :--- | :--- |
 | `doorbell_host` / `port` / `use_https` | IP, puerto (`80` o `443`) y protocolo del portero. |
-| `doorbell_user` / `password` | Credenciales ISAPI (autenticación Digest). Si devuelve `401`, el complemento se detiene para no bloquear la cuenta. |
+| `doorbell_user` / `password` | Credenciales ISAPI (autenticación Digest). Si devuelve `401`, el complemento marca `offline` y aplica reintentos espaciados (`60 s → 180 s → 300 s`) para evitar bloquear la cuenta y recuperarse automáticamente cuando el portero vuelva a responder. |
 | `mqtt_host` / `port` / `user` / `password` | Datos de tu broker Mosquitto. |
 | `base_topic` / `discovery_prefix` | Prefijo de tópicos MQTT y prefijo de MQTT Discovery (`homeassistant`). |
 | `device_identifier` | `auto` (acopla al dispositivo de `pergolafabio`), `standalone` (dispositivo separado) o ID manual. |

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+- Automatic recovery from transient `HTTP 401` errors (e.g. hung or rebooting intercom): replaced `sys.exit(1)` with safe progressive backoff (`60 s -> 180 s -> 300 s`), preventing Supervisor Watchdog crash-loops and permanent `error` state.
+- Startup wait loop until `/ISAPI/System/deviceInfo` and real door names are read, avoiding duplicate MQTT Discovery entities with fallback identifiers if Home Assistant boots before the intercom.
+- Safe logging of `HTTP 401` response snippets (without exposing credentials) and guarded background `AcsEvent` resync threads.
+
 ## 1.0.1
 - Fixed `bytes`/`str` decoding issue on `subscribeEvent` multipart stream when firmware omits charset.
 - Added `translations/es.yaml` and `translations/en.yaml` for inline configuration help in Home Assistant.
