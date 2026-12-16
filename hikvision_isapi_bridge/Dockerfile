@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # Dependencias minimas: ISAPI (aiohikvision) y cliente MQTT v2 (paho-mqtt)
-RUN pip install --no-cache-dir "aiohikvision[isapi]==0.3.0b5" paho-mqtt==2.1.0
+RUN pip install --no-cache-dir "aiohikvision[isapi]==0.3.0b6" paho-mqtt==2.1.0
 
 # Copiar el servicio principal
 COPY bridge.py /app/bridge.py
