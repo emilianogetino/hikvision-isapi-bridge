@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+- ISAPI requests, the `subscribeEvent` stream and the `AcsEvent` searches now go through [aiohikvision](https://github.com/webysther/aio-hikvision) instead of `requests` and a parser of our own. Options, entities, MQTT topics and states stay the same.
+- The bridge runs on asyncio, and the image on Python 3.13.
+
 ## 1.0.2
 - Automatic recovery from transient `HTTP 401` errors (e.g. hung or rebooting intercom): replaced `sys.exit(1)` with safe progressive backoff (`60 s -> 180 s -> 300 s`), preventing Supervisor Watchdog crash-loops and permanent `error` state.
 - Startup wait loop until `/ISAPI/System/deviceInfo` and real door names are read, avoiding duplicate MQTT Discovery entities with fallback identifiers if Home Assistant boots before the intercom.

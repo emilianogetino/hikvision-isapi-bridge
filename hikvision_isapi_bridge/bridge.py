@@ -1,20 +1,27 @@
+import asyncio
 import json
 import logging
 import re
 import signal
+import ssl
 import sys
-import threading
-import time
-import xml.etree.ElementTree as ET
-from datetime import datetime
 
 import paho.mqtt.client as mqtt
-import requests
-from requests.auth import HTTPDigestAuth
-import urllib3
-
-# Evitar avisos si el usuario activa HTTPS con certificado autofirmado del portero
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+from aiohikvision import (
+    BadCredentials,
+    BehaviourPatch,
+    DoorNumber,
+    HikvisionClient,
+    HikvisionError,
+    LockedOut,
+    Subscription,
+    Unreachable,
+)
+from aiohikvision.isapi.wire.faults import AuthHiccup
+from aiohikvision.isapi.wire.feed import StreamBehaviour
+from aiohikvision.services.events import Events
+from aiohikvision.services.intercom.access_log import AccessLog, DoorEvent, door_event_of
+from aiohikvision.services.settings.doors import read_name
 
 # ==============================================================================
 # CARGA DE OPCIONES DEL COMPLEMENTO (/data/options.json)
@@ -35,8 +42,6 @@ DOORBELL_PORT = int(CFG.get("doorbell_port", 80))
 DOORBELL_HTTPS = bool(CFG.get("doorbell_use_https", False))
 DOORBELL_USER = CFG["doorbell_user"].strip()
 DOORBELL_PASS = CFG.get("doorbell_password", "")
-SCHEME = "https" if DOORBELL_HTTPS else "http"
-BASE_URL = f"{SCHEME}://{DOORBELL_HOST}:{DOORBELL_PORT}"
 
 MQTT_HOST = CFG["mqtt_host"].strip()
 MQTT_PORT = int(CFG.get("mqtt_port", 1883))
@@ -62,45 +67,29 @@ EXCEPTION_RESET_SEC = int(CFG.get("exception_reset_sec", 30))
 RAW_DOORS = CFG.get("doors") or []
 AVAIL_TOPIC = f"{BASE_TOPIC}/status"
 
+# Rechazos de credenciales (HTTP 401): se reintentan con AUTH_BACKOFF_STEPS
+AUTH_ERRORS = (BadCredentials, LockedOut, AuthHiccup)
+# Eventos de AcsEvent que activan el sensor de alerta (minor 92 y 216)
+EXCEPTION_EVENTS = (DoorEvent.ABNORMALLY_UNLOCKED, DoorEvent.NOT_CLOSED)
+
 # ==============================================================================
-# ESTADO GLOBAL Y SINCRONIZACION DE HILOS
+# ESTADO GLOBAL
 # ==============================================================================
-running = True
 stream_online = False
-active_response = None
-resp_lock = threading.Lock()
-sync_lock = threading.Lock()
+sync_lock = asyncio.Lock()
 exc_timers = {}
-exc_lock = threading.Lock()
+background_tasks = set()
 
 # Metadatos resueltos del dispositivo y mapa de puertas activas {door_no: dict}
 device_meta = {}
 doors_by_no = {}
 
 
-def handle_signal(signum, _frame):
-    """Detiene el bucle y cierra el socket HTTP de forma ordenada."""
-    global running
-    log.info("Senal %s recibida: cerrando puente de forma ordenada...", signum)
-    running = False
-    with resp_lock:
-        if active_response is not None:
-            try:
-                active_response.close()
-            except Exception:
-                pass
-
-
-signal.signal(signal.SIGTERM, handle_signal)
-signal.signal(signal.SIGINT, handle_signal)
-
-
-def sleep_interruptible(seconds):
-    """Duerme en intervalos de 1 s para responder de inmediato al apagado."""
-    for _ in range(int(seconds)):
-        if not running:
-            break
-        time.sleep(1)
+def run_in_background(coroutine):
+    """Lanza una corrutina y guarda su referencia hasta que termine."""
+    task = asyncio.create_task(coroutine)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
 
 
 def slugify(text):
@@ -109,61 +98,53 @@ def slugify(text):
     return cleaned or "device"
 
 
-def xml_find_text(root, tag_name, default=""):
-    """Busca una etiqueta XML ignorando el espacio de nombres ISAPI."""
-    elem = root.find(f".//{{*}}{tag_name}")
-    if elem is not None and elem.text:
-        return elem.text.strip()
-    return default
+def describe_error(err):
+    """Resume un error del portero: su tipo y lo que dijo, sin credenciales."""
+    return f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
 
 
-def build_401_detail(resp):
-    """Resume de forma segura la respuesta HTTP 401 del portero sin exponer credenciales."""
-    detail = ""
-    try:
-        raw = (resp.text or "").strip()
-        if raw:
-            compact = re.sub(r"\s+", " ", raw)
-            detail = f" [{compact[:160]}]"
-    except Exception:
-        pass
-    return f"Credenciales rechazadas o sesion rechazada por el portero (HTTP 401){detail}"
+def build_ssl_context():
+    """Acepta el certificado autofirmado del portero si el usuario activa HTTPS."""
+    if not DOORBELL_HTTPS:
+        return None
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
-def isapi_get_xml(path, timeout=10):
-    """Realiza una consulta GET ISAPI con Digest Auth y devuelve el arbol XML."""
-    url = f"{BASE_URL}{path}"
-    r = requests.get(
-        url,
-        auth=HTTPDigestAuth(DOORBELL_USER, DOORBELL_PASS),
-        timeout=timeout,
-        verify=False,
-        headers={"Connection": "close"},
-    )
-    if r.status_code == 401:
-        raise PermissionError(build_401_detail(r))
-    r.raise_for_status()
-    return ET.fromstring(r.text)
+def door_number_source():
+    """
+    Indica de donde sale el doorNo de cada evento: del propio evento o de AcsEvent.
+    AcsEvent corrige el fallo de firmware V3.9.0 donde subscribeEvent siempre envia doorNo=1.
+    """
+    if VERIFY_MODE == "never":
+        return DoorNumber.EVENT
+    if VERIFY_MODE == "always" or len(RAW_DOORS) > 1 or any(int(d["door_no"]) > 1 for d in RAW_DOORS):
+        return DoorNumber.ACCESS_LOG
+    return DoorNumber.EVENT
 
 
-def load_device_and_doors_info():
-    """Lee /ISAPI/System/deviceInfo y /ISAPI/AccessControl/Door/param/{n}."""
+async def load_device_and_doors_info(hikvision):
+    """Conecta con el portero y lee su identidad y el nombre de cada puerta configurada."""
     global device_meta, doors_by_no
-
-    dev_name = "Portero"
-    model = "Hikvision Intercom"
-    serial = ""
-    sw_ver = ""
-    hw_ver = ""
 
     # Dejar propagar errores de red/401 para que el arranque espere al portero real
     # y no publique entidades MQTT duplicadas con identificador/serial erroneo.
-    root = isapi_get_xml("/ISAPI/System/deviceInfo")
-    dev_name = xml_find_text(root, "deviceName", dev_name)
-    model = xml_find_text(root, "model", model)
-    serial = xml_find_text(root, "serialNumber", "")
-    sw_ver = xml_find_text(root, "firmwareVersion", "")
-    hw_ver = xml_find_text(root, "hardwareVersion", "")
+    device = await hikvision.connect(
+        DOORBELL_HOST,
+        DOORBELL_USER,
+        DOORBELL_PASS,
+        port=DOORBELL_PORT,
+        https=DOORBELL_HTTPS,
+        ssl_context=build_ssl_context(),
+    )
+    dev_name = device.identity.name
+    model = device.identity.model
+    serial = device.identity.serial
+    # "V3.9.0 build 250929" -> "V3.9.0"
+    sw_ver = str(device.identity.firmware).partition(" build ")[0]
+    hw_ver = device.identity.hardware
     log.info(
         "Portero detectado: nombre='%s', modelo='%s', fw='%s', serie='%s'",
         dev_name,
@@ -212,16 +193,15 @@ def load_device_and_doors_info():
 
         if raw_name.lower() in ("", "auto"):
             try:
-                d_root = isapi_get_xml(f"/ISAPI/AccessControl/Door/param/{door_no}")
-                api_name = xml_find_text(d_root, "doorName", "")
+                api_name = await read_name(device.link, door_no)
                 if api_name:
                     resolved_door_name = api_name
                     log.info("Puerta %s: nombre leido del portero -> '%s'", door_no, resolved_door_name)
                 else:
                     resolved_door_name = f"Puerta {door_no}"
-            except (PermissionError, requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            except (*AUTH_ERRORS, Unreachable):
                 raise
-            except Exception as err:
+            except HikvisionError as err:
                 log.warning("No se pudo leer Door/param/%s (%s); usando nombre generico.", door_no, err)
                 resolved_door_name = f"Puerta {door_no}"
 
@@ -236,14 +216,7 @@ def load_device_and_doors_info():
             "enable_exception_sensor": bool(entry.get("enable_exception_sensor", False)),
         }
 
-
-def should_verify_with_acsevent():
-    """Indica si debemos confirmar el doorNo real consultando AcsEvent al llegar un evento."""
-    if VERIFY_MODE == "always":
-        return True
-    if VERIFY_MODE == "never":
-        return False
-    return len(doors_by_no) > 1 or any(d > 1 for d in doors_by_no)
+    return device
 
 
 def entity_topics(door_no, kind):
@@ -372,10 +345,9 @@ def publish_entity_state(client, door_no, kind, is_on, minor_code, event_time, s
 
 def cancel_exception_timer(door_no):
     """Cancela cualquier temporizador pendiente de rearme de alerta para esa puerta."""
-    with exc_lock:
-        t = exc_timers.pop(door_no, None)
-        if t is not None:
-            t.cancel()
+    timer = exc_timers.pop(door_no, None)
+    if timer is not None:
+        timer.cancel()
 
 
 def trigger_exception(client, door_no, minor_code, event_time, source):
@@ -391,149 +363,44 @@ def trigger_exception(client, door_no, minor_code, event_time, source):
         def _reset():
             publish_entity_state(client, door_no, "exception", False, 0, event_time, "auto_reset")
 
-        timer = threading.Timer(EXCEPTION_RESET_SEC, _reset)
-        timer.daemon = True
-        with exc_lock:
-            exc_timers[door_no] = timer
-        timer.start()
+        exc_timers[door_no] = asyncio.get_running_loop().call_later(EXCEPTION_RESET_SEC, _reset)
 
 
-def query_acsevent_page(minor_code, position=0, max_results=30):
-    """Consulta una pagina de eventos en /ISAPI/AccessControl/AcsEvent."""
-    url = f"{BASE_URL}/ISAPI/AccessControl/AcsEvent?format=json"
-    body = {
-        "AcsEventCond": {
-            "searchID": "1",
-            "searchResultPosition": position,
-            "maxResults": max_results,
-            "major": 5,
-            "minor": minor_code,
-            "timeReverseOrder": True,
-        }
-    }
-    r = requests.post(
-        url,
-        auth=HTTPDigestAuth(DOORBELL_USER, DOORBELL_PASS),
-        json=body,
-        timeout=10,
-        verify=False,
-        headers={"Connection": "close"},
-    )
-    if r.status_code == 401:
-        raise PermissionError(build_401_detail(r))
-    r.raise_for_status()
-    return r.json().get("AcsEvent", {})
+def format_time(moment):
+    """Escribe la fecha de un evento en el reloj del portero (sin zona si el portero no la indica)."""
+    if moment is None:
+        return ""
+    # aiohikvision lee como UTC las fechas que AcsEvent da sin zona horaria
+    return (moment.replace(tzinfo=None) if not moment.utcoffset() else moment).isoformat()
 
 
-def find_latest_events_by_door(minor_code, target_doors, max_pages=25):
+async def find_last_change(access_log, events, doors):
     """
-    Pagina AcsEvent para un minor concreto hasta encontrar el registro mas reciente
-    de cada puerta solicitada (el firmware V3.9.0 ignora doorNo en AcsEventCond).
+    Busca en AcsEvent cual de dos eventos opuestos (p. ej. cierre y apertura) fue el ultimo en cada puerta.
+    Devuelve {door_no: (evento, fecha)}, sin las puertas que no tienen ninguno. A igual fecha gana el segundo.
     """
-    found = {}
-    remaining = set(target_doors)
-    if not remaining:
-        return found
-
-    page_size = 30
-    for page in range(max_pages):
-        if not running or not remaining:
-            break
-        data = query_acsevent_page(minor_code, position=page * page_size, max_results=page_size)
-        info_list = data.get("InfoList") or []
-        if not info_list:
-            break
-
-        for item in info_list:
-            dno = item.get("doorNo")
-            if dno in remaining:
-                found[dno] = item
-                remaining.remove(dno)
-                if not remaining:
-                    break
-
-        if data.get("responseStatusStrg") != "MORE":
-            break
-
-    return found
+    last = {}
+    for event in events:
+        for door_no, frame in (await access_log.latest(event, doors)).items():
+            moment = frame.device_time
+            if moment is not None and (door_no not in last or moment >= last[door_no][1]):
+                last[door_no] = (event, moment)
+    return last
 
 
-def parse_local_dt(ts_str):
-    """Convierte las fechas de subscribeEvent (ISO) o AcsEvent a datetime naive local."""
-    if not ts_str:
-        return None
-    clean = ts_str.strip().replace("T", " ")
-    # Eliminar sufijo de zona horaria (+01:00 / Z) para comparar en reloj local del portero
-    clean = re.sub(r"(Z|[+-]\d{2}:?\d{2})$", "", clean)
-    try:
-        return datetime.strptime(clean[:19], "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return None
-
-
-def resolve_true_door_no(minor_code, stream_dt_str, fallback_door_no):
-    """
-    Confirma el doorNo autentico consultando los ultimos eventos en AcsEvent.
-    Corrige el fallo de firmware V3.9.0 donde subscribeEvent siempre envia doorNo=1.
-    """
-    target_dt = parse_local_dt(stream_dt_str)
-
-    for attempt in range(2):
-        try:
-            data = query_acsevent_page(minor_code=0, position=0, max_results=10)
-            info_list = data.get("InfoList") or []
-            for item in info_list:
-                if item.get("minor") != minor_code:
-                    continue
-                item_dt = parse_local_dt(item.get("time", ""))
-                if target_dt is None or item_dt is None:
-                    return int(item.get("doorNo", fallback_door_no))
-                if abs((target_dt - item_dt).total_seconds()) <= 5:
-                    true_door = int(item.get("doorNo", fallback_door_no))
-                    log.debug(
-                        "doorNo verificado por AcsEvent: stream=%s -> real=%s (minor=%s)",
-                        fallback_door_no,
-                        true_door,
-                        minor_code,
-                    )
-                    return true_door
-        except PermissionError:
-            raise
-        except Exception as err:
-            log.warning("Error verificando doorNo en AcsEvent: %s", err)
-            return fallback_door_no
-
-        if attempt == 0:
-            time.sleep(0.3)
-
-    log.debug("No hubo coincidencia reciente en AcsEvent para minor=%s; usando doorNo=%s", minor_code, fallback_door_no)
-    return fallback_door_no
-
-
-def sync_all_doors(client, reason="inicio"):
+async def sync_all_doors(client, device, reason="inicio"):
     """Resincroniza desde AcsEvent el estado real de todas las puertas habilitadas."""
-    with sync_lock:
+    async with sync_lock:
         try:
+            access_log = AccessLog(device.link)
             contact_doors = [d for d, c in doors_by_no.items() if c["enable_door_sensor"]]
             lock_doors = [d for d, c in doors_by_no.items() if c["enable_lock_sensor"]]
             exc_doors = [d for d, c in doors_by_no.items() if c["enable_exception_sensor"]]
 
             if contact_doors:
-                ev25_map = find_latest_events_by_door(25, contact_doors)
-                ev26_map = find_latest_events_by_door(26, contact_doors)
+                last = await find_last_change(access_log, (DoorEvent.CLOSED, DoorEvent.OPENED), contact_doors)
                 for dno in contact_doors:
-                    e25 = ev25_map.get(dno)
-                    e26 = ev26_map.get(dno)
-                    t25 = e25.get("time", "") if e25 else ""
-                    t26 = e26.get("time", "") if e26 else ""
-
-                    if t25 and (not t26 or t25 >= t26):
-                        is_open = not doors_by_no[dno]["invert_logic"]
-                        publish_entity_state(client, dno, "contact", is_open, 25, t25, f"AcsEvent:{reason}")
-                    elif t26:
-                        is_open = bool(doors_by_no[dno]["invert_logic"])
-                        publish_entity_state(client, dno, "contact", is_open, 26, t26, f"AcsEvent:{reason}")
-                    else:
+                    if dno not in last:
                         # El firmware no ofrece lectura directa del pin; queda en unknown hasta el primer cambio
                         log.warning(
                             "Puerta %s (%s): sin eventos 25/26 en AcsEvent. "
@@ -541,29 +408,33 @@ def sync_all_doors(client, reason="inicio"):
                             dno,
                             doors_by_no[dno]["name"],
                         )
+                        continue
+                    event, moment = last[dno]
+                    is_open = (event is DoorEvent.OPENED) != doors_by_no[dno]["invert_logic"]
+                    publish_entity_state(
+                        client, dno, "contact", is_open, event.minor, format_time(moment), f"AcsEvent:{reason}"
+                    )
 
             if lock_doors:
-                ev21_map = find_latest_events_by_door(21, lock_doors)
-                ev22_map = find_latest_events_by_door(22, lock_doors)
+                last = await find_last_change(access_log, (DoorEvent.UNLOCKED, DoorEvent.LOCKED), lock_doors)
                 for dno in lock_doors:
-                    e21 = ev21_map.get(dno)
-                    e22 = ev22_map.get(dno)
-                    t21 = e21.get("time", "") if e21 else ""
-                    t22 = e22.get("time", "") if e22 else ""
-                    if t21 and (not t22 or t21 > t22):
-                        publish_entity_state(client, dno, "lock", True, 21, t21, f"AcsEvent:{reason}")
-                    else:
-                        publish_entity_state(client, dno, "lock", False, 22 if t22 else 0, t22, f"AcsEvent:{reason}")
+                    event, moment = last.get(dno, (None, None))
+                    publish_entity_state(
+                        client,
+                        dno,
+                        "lock",
+                        event is DoorEvent.UNLOCKED,
+                        event.minor if event else 0,
+                        format_time(moment),
+                        f"AcsEvent:{reason}",
+                    )
 
             for dno in exc_doors:
                 publish_entity_state(client, dno, "exception", False, 0, "", f"init:{reason}")
-
-            return True
-        except PermissionError:
+        except AUTH_ERRORS:
             raise
-        except Exception as err:
-            log.error("Error durante resincronizacion AcsEvent (%s): %s", reason, err)
-            return False
+        except HikvisionError as err:
+            log.error("Error durante resincronizacion AcsEvent (%s): %s", reason, describe_error(err))
 
 
 def on_mqtt_connect(client, _userdata, _flags, reason_code, _properties):
@@ -578,237 +449,215 @@ def on_mqtt_connect(client, _userdata, _flags, reason_code, _properties):
         log.error("Error al conectar con el broker MQTT (codigo=%s)", reason_code)
 
 
-def sync_all_doors_safe(client, reason="background"):
-    """Envuelve sync_all_doors para hilos en segundo plano sin lanzar excepciones no controladas."""
+async def sync_all_doors_safe(client, device, reason="background"):
+    """Envuelve sync_all_doors para tareas en segundo plano sin lanzar excepciones no controladas."""
     try:
-        sync_all_doors(client, reason=reason)
-    except PermissionError as err:
-        log.warning("Resincronizacion AcsEvent (%s) rechazada con 401: %s", reason, err)
+        await sync_all_doors(client, device, reason=reason)
+    except AUTH_ERRORS as err:
+        log.warning("Resincronizacion AcsEvent (%s) rechazada: %s", reason, describe_error(err))
 
 
-def on_mqtt_message(client, _userdata, msg):
+def on_mqtt_message(client, userdata, msg):
     """Si Home Assistant arranca o recarga MQTT, reenvia Discovery y resincroniza."""
     payload = msg.payload.decode("utf-8", errors="ignore").strip()
     if msg.topic == f"{DISCOVERY_PREFIX}/status" and payload == "online":
         log.info("Home Assistant online: reenviando Discovery y sincronizando puertas...")
         publish_discovery(client)
-        threading.Thread(
-            target=sync_all_doors_safe,
-            args=(client, "ha_startup"),
-            daemon=True,
-        ).start()
+        # paho llama desde su propio hilo: la resincronizacion se ejecuta en el bucle de asyncio
+        loop, device = userdata
+        loop.call_soon_threadsafe(
+            lambda: run_in_background(sync_all_doors_safe(client, device, reason="ha_startup"))
+        )
         if stream_online:
             publish_availability(client, True)
 
 
-def handle_stream_json(client, data):
-    """Procesa cada bloque JSON recibido en tiempo real desde subscribeEvent."""
-    event_type = data.get("eventType")
-
-    if event_type == "heartBeat":
-        log.debug("heartBeat recibido (%s)", data.get("dateTime", ""))
-        if not stream_online:
-            log.info("Stream subscribeEvent activo (primer heartBeat recibido).")
-            sync_all_doors(client, reason="stream_conectado")
-            publish_availability(client, True)
-        return
-
-    if event_type != "AccessControllerEvent":
-        return
-
-    ace = data.get("AccessControllerEvent") or {}
-    # Ignorar eventos historicos antiguos enviados al abrir la conexion
-    if ace.get("currentEvent") is not True:
-        return
-
-    major = ace.get("majorEventType")
-    minor = ace.get("subEventType")
-    if major != 5 or minor not in (21, 22, 25, 26, 92, 216):
-        log.debug("Evento ignorado: major=%s minor=%s", major, minor)
-        return
-
-    ev_time = data.get("dateTime", "")
-    raw_door = int(ace.get("doorNo", 1))
-    door_no = resolve_true_door_no(minor, ev_time, raw_door) if should_verify_with_acsevent() else raw_door
-
+def handle_stream_event(client, frame):
+    """Procesa en tiempo real cada evento de puerta recibido desde subscribeEvent."""
+    event = door_event_of(frame)
+    door_no = frame.extra.get("door") or 1
     dcfg = doors_by_no.get(door_no)
-    if not dcfg:
-        log.debug("Evento minor=%s de puerta %s ignorado (puerta no configurada).", minor, door_no)
+    if event is None or not dcfg:
+        log.debug("Evento ignorado: tipo=%s puerta=%s", frame.raw_type, door_no)
         return
 
-    if not stream_online:
-        publish_availability(client, True)
+    ev_time = format_time(frame.device_time)
 
-    if minor in (25, 26) and dcfg["enable_door_sensor"]:
-        is_open = (minor == 25)
-        if dcfg["invert_logic"]:
-            is_open = not is_open
-        publish_entity_state(client, door_no, "contact", is_open, minor, ev_time, "subscribeEvent")
+    if event in (DoorEvent.OPENED, DoorEvent.CLOSED) and dcfg["enable_door_sensor"]:
+        is_open = (event is DoorEvent.OPENED) != dcfg["invert_logic"]
+        publish_entity_state(client, door_no, "contact", is_open, event.minor, ev_time, "subscribeEvent")
         # Si la puerta se cierra (26), limpiamos automaticamente cualquier alerta activa
-        if minor == 26 and dcfg["enable_exception_sensor"]:
+        if event is DoorEvent.CLOSED and dcfg["enable_exception_sensor"]:
             cancel_exception_timer(door_no)
-            publish_entity_state(client, door_no, "exception", False, 26, ev_time, "door_closed")
+            publish_entity_state(client, door_no, "exception", False, event.minor, ev_time, "door_closed")
 
-    elif minor in (21, 22) and dcfg["enable_lock_sensor"]:
-        is_unlocked = (minor == 21)
-        publish_entity_state(client, door_no, "lock", is_unlocked, minor, ev_time, "subscribeEvent")
+    elif event in (DoorEvent.UNLOCKED, DoorEvent.LOCKED) and dcfg["enable_lock_sensor"]:
+        is_unlocked = event is DoorEvent.UNLOCKED
+        publish_entity_state(client, door_no, "lock", is_unlocked, event.minor, ev_time, "subscribeEvent")
 
-    elif minor in (92, 216) and dcfg["enable_exception_sensor"]:
-        trigger_exception(client, door_no, minor, ev_time, "subscribeEvent")
+    elif event in EXCEPTION_EVENTS:
+        trigger_exception(client, door_no, event.minor, ev_time, "subscribeEvent")
 
 
-def run_periodic_resync(client):
-    """Hilo opcional de resincronizacion periodica (solo activo si resync_interval_sec > 0)."""
-    while running:
-        sleep_interruptible(RESYNC_INTERVAL_SEC)
-        if running and stream_online:
+async def run_periodic_resync(client, device):
+    """Tarea opcional de resincronizacion periodica (solo activa si resync_interval_sec > 0)."""
+    while True:
+        await asyncio.sleep(RESYNC_INTERVAL_SEC)
+        if stream_online:
             log.info("Ejecutando resincronizacion periodica AcsEvent...")
-            sync_all_doors_safe(client, reason="periodica")
+            await sync_all_doors_safe(client, device, reason="periodica")
 
 
-def run_subscribe_loop(client):
-    """Mantiene abierto subscribeEvent en modo all con watchdog y reconexion segura."""
-    global active_response
-    url = f"{BASE_URL}/ISAPI/Event/notification/subscribeEvent"
-    xml_body = (
-        '<SubscribeEvent version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
-        f"<heartbeat>{HEARTBEAT_SEC}</heartbeat>"
-        "<eventMode>all</eventMode>"
-        "</SubscribeEvent>"
-    ).encode("utf-8")
-    read_timeout = HEARTBEAT_SEC * 3 + 4
+async def run_subscription(client, device):
+    """
+    Mantiene una suscripcion a subscribeEvent en modo all hasta que se corta.
+    Devuelve si llego a funcionar y el error que la corto (None si fue silencio o cierre).
+    """
+    frames = asyncio.Queue()
+    connected = asyncio.Event()
+    ended = asyncio.get_running_loop().create_future()
+
+    def on_state(is_connected, fault):
+        if is_connected:
+            connected.set()
+        elif not ended.done():
+            ended.set_result(fault)
+
+    async def process_events():
+        await connected.wait()
+        await sync_all_doors(client, device, reason="stream_conectado")
+        log.info("Stream subscribeEvent activo.")
+        publish_availability(client, True)
+        while True:
+            frame = await frames.get()
+            # Con las credenciales rechazadas no se puede verificar doorNo en AcsEvent
+            device.link.raise_if_blocked()
+            async with sync_lock:
+                handle_stream_event(client, frame)
+
+    # Se crea aqui y no con device.events, que falta si el portero no anuncia sus eventos
+    feed = Events(device.link, device.behaviours).subscribe(
+        frames.put_nowait, on_state, Subscription(heartbeat=HEARTBEAT_SEC)
+    )
+    reader = asyncio.create_task(feed.run())
+    worker = asyncio.create_task(process_events())
+    try:
+        await asyncio.wait((reader, worker, ended), return_when=asyncio.FIRST_COMPLETED)
+        if ended.done():
+            fault = ended.result()
+        else:
+            fault = worker.exception() if worker.done() else None
+        if feed.behaviour is StreamBehaviour.QUIET:
+            log.warning("Watchdog: sin heartBeat tras %ss. Forzando reconexion...", feed.silence_limit)
+        return bool(feed.stats.heartbeats or feed.stats.frames), fault
+    finally:
+        reader.cancel()
+        worker.cancel()
+        await asyncio.gather(reader, worker, return_exceptions=True)
+
+
+async def run_subscribe_loop(client, device):
+    """Reabre subscribeEvent cada vez que se corta, con espera segura entre intentos."""
     current_backoff = BASE_RECONNECT_DELAY
     auth_attempts = 0
 
-    while running:
-        resp = None
-        auth_error = False
-        auth_wait_sec = AUTH_BACKOFF_STEPS[0]
-        try:
-            log.info(
-                "Abriendo subscribeEvent en %s (heartbeat=%ss, timeout=%ss)...",
-                url,
-                HEARTBEAT_SEC,
-                read_timeout,
-            )
-            resp = requests.post(
-                url,
-                auth=HTTPDigestAuth(DOORBELL_USER, DOORBELL_PASS),
-                data=xml_body,
-                headers={"Content-Type": "application/xml", "Connection": "close"},
-                stream=True,
-                verify=False,
-                timeout=(10, read_timeout),
-            )
-            with resp_lock:
-                active_response = resp
+    while True:
+        log.info("Abriendo subscribeEvent en %s (heartbeat=%ss)...", DOORBELL_HOST, HEARTBEAT_SEC)
+        worked, fault = await run_subscription(client, device)
+        publish_availability(client, False)
+        if worked:
+            # Conexion confirmada sana: reiniciar backoff al valor base
+            current_backoff = BASE_RECONNECT_DELAY
+            auth_attempts = 0
 
-            if resp.status_code == 401:
-                # No terminar el proceso con sys.exit(1): el Watchdog del Supervisor lo reiniciaria
-                # en bucle rapido y acabaria dejandolo en estado 'error' permanente.
-                raise PermissionError(build_401_detail(resp))
-
-            if resp.status_code != 200:
-                log.warning("HTTP %s al abrir subscribeEvent: %s", resp.status_code, resp.text[:200])
-                raise RuntimeError(f"HTTP {resp.status_code}")
-
-            # Parser incremental de bloques JSON sobre multipart/form-data (decodificando bytes a UTF-8)
-            collecting = False
-            depth = 0
-            in_string = False
-            escape = False
-            buf = []
-
-            for raw_bytes in resp.iter_lines(chunk_size=1, decode_unicode=False):
-                if not running:
-                    break
-                if not raw_bytes:
-                    continue
-
-                raw_line = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else raw_bytes
-                line = raw_line.strip()
-
-                if not collecting and ("Device hardware error" in line or "Device Error" in line):
-                    log.warning("El portero devolvio 'Device hardware error' (sesion previa liberandose).")
-                    break
-
-                if not collecting:
-                    if line.startswith("{"):
-                        collecting = True
-                        depth = 0
-                        in_string = False
-                        escape = False
-                        buf = []
-                    else:
-                        continue
-
-                buf.append(raw_line)
-                for ch in raw_line:
-                    if escape:
-                        escape = False
-                        continue
-                    if ch == "\\" and in_string:
-                        escape = True
-                        continue
-                    if ch == '"':
-                        in_string = not in_string
-                        continue
-                    if not in_string:
-                        if ch == "{":
-                            depth += 1
-                        elif ch == "}":
-                            depth -= 1
-
-                if depth == 0:
-                    collecting = False
-                    raw_json = "\n".join(buf)
-                    try:
-                        parsed = json.loads(raw_json)
-                        handle_stream_json(client, parsed)
-                        # Conexion confirmada sana: reiniciar backoff al valor base
-                        current_backoff = BASE_RECONNECT_DELAY
-                        auth_attempts = 0
-                    except json.JSONDecodeError as err:
-                        log.debug("Bloque JSON parcial ignorado: %s", err)
-                elif len(buf) > 500:
-                    collecting = False
-                    buf = []
-
-        except PermissionError as err:
-            auth_error = True
-            auth_wait_sec = AUTH_BACKOFF_STEPS[min(auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
+        if isinstance(fault, AUTH_ERRORS):
+            wait_s = AUTH_BACKOFF_STEPS[min(auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
             auth_attempts += 1
             log.error(
                 "%s. Esperando %ss antes de reintentar (evita bloqueo de cuenta y parada definitiva del complemento).",
-                err,
-                auth_wait_sec,
+                describe_error(fault),
+                wait_s,
             )
-        except requests.exceptions.ReadTimeout:
-            log.warning("Watchdog: sin heartBeat tras %ss. Forzando reconexion...", read_timeout)
-        except Exception as err:
-            if running:
-                log.warning("Stream subscribeEvent interrumpido: %s", err)
+            await asyncio.sleep(wait_s)
+            # Tras un rechazo, aiohikvision no envia nada mas hasta recibir credenciales de nuevo
+            device.link.replace_credentials(DOORBELL_USER, DOORBELL_PASS)
+            continue
+
+        auth_attempts = 0
+        if fault is not None:
+            log.warning("Stream subscribeEvent interrumpido: %s", describe_error(fault))
+        log.info("Esperando %ss a que el portero libere la sesion...", current_backoff)
+        await asyncio.sleep(current_backoff)
+        current_backoff = min(current_backoff + 5, MAX_RECONNECT_DELAY)
+
+
+async def wait_for_device(hikvision):
+    """
+    Espera hasta leer deviceInfo y nombres reales del portero para evitar entidades MQTT duplicadas
+    y permitir recuperacion automatica si HA arranca antes que el portero o tras un 401 transitorio.
+    """
+    init_backoff = BASE_RECONNECT_DELAY
+    init_auth_attempts = 0
+    while True:
+        try:
+            return await load_device_and_doors_info(hikvision)
+        except AUTH_ERRORS as err:
+            wait_s = AUTH_BACKOFF_STEPS[min(init_auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
+            init_auth_attempts += 1
+            log.error(
+                "%s. Esperando %ss antes de reintentar arranque (evita bloqueo de cuenta y bucle del Supervisor).",
+                describe_error(err),
+                wait_s,
+            )
+            await asyncio.sleep(wait_s)
+        except HikvisionError as err:
+            init_auth_attempts = 0
+            log.warning(
+                "Portero no accesible durante el arranque (%s). Reintentando en %ss...",
+                describe_error(err),
+                init_backoff,
+            )
+            await asyncio.sleep(init_backoff)
+            init_backoff = min(init_backoff + 5, MAX_RECONNECT_DELAY)
+
+
+async def run_bridge():
+    """Conecta con el portero y con el broker MQTT, y mantiene el puente hasta que se cancela."""
+    overrides = BehaviourPatch(door_number=door_number_source())
+    async with HikvisionClient(overrides=overrides) as hikvision:
+        device = await wait_for_device(hikvision)
+
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"hikvision_isapi_{device_meta['serial_slug']}",
+            userdata=(asyncio.get_running_loop(), device),
+        )
+        if MQTT_USER:
+            client.username_pw_set(MQTT_USER, MQTT_PASS)
+
+        # Ultima voluntad MQTT (LWT): marca offline si el contenedor cae inesperadamente
+        client.will_set(AVAIL_TOPIC, "offline", qos=1, retain=True)
+        client.on_connect = on_mqtt_connect
+        client.on_message = on_mqtt_message
+
+        log.info("Conectando al broker MQTT %s:%s...", MQTT_HOST, MQTT_PORT)
+        client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
+        client.loop_start()
+
+        if RESYNC_INTERVAL_SEC > 0:
+            run_in_background(run_periodic_resync(client, device))
+
+        try:
+            # Sincronizacion inicial inmediata por AcsEvent antes de abrir subscribeEvent
+            await sync_all_doors_safe(client, device, reason="arranque")
+            await run_subscribe_loop(client, device)
         finally:
-            with resp_lock:
-                active_response = None
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-
-        if running:
             publish_availability(client, False)
-            if auth_error:
-                sleep_interruptible(auth_wait_sec)
-            else:
-                auth_attempts = 0
-                log.info("Esperando %ss a que el portero libere la sesion...", current_backoff)
-                sleep_interruptible(current_backoff)
-                current_backoff = min(current_backoff + 5, MAX_RECONNECT_DELAY)
+            client.loop_stop()
+            client.disconnect()
 
 
-def main():
+async def main():
     if not DOORBELL_PASS:
         log.error("Falta configurar 'doorbell_password' en la pestana Configuracion del complemento.")
         sys.exit(1)
@@ -823,66 +672,16 @@ def main():
         VERIFY_MODE,
     )
 
-    # Esperar hasta leer deviceInfo y nombres reales del portero para evitar entidades MQTT duplicadas
-    # y permitir recuperacion automatica si HA arranca antes que el portero o tras un 401 transitorio.
-    init_backoff = BASE_RECONNECT_DELAY
-    init_auth_attempts = 0
-    while running:
-        try:
-            load_device_and_doors_info()
-            break
-        except PermissionError as err:
-            wait_s = AUTH_BACKOFF_STEPS[min(init_auth_attempts, len(AUTH_BACKOFF_STEPS) - 1)]
-            init_auth_attempts += 1
-            log.error(
-                "%s. Esperando %ss antes de reintentar arranque (evita bloqueo de cuenta y bucle del Supervisor).",
-                err,
-                wait_s,
-            )
-            sleep_interruptible(wait_s)
-        except Exception as err:
-            init_auth_attempts = 0
-            log.warning(
-                "Portero no accesible durante el arranque (%s). Reintentando en %ss...",
-                err,
-                init_backoff,
-            )
-            sleep_interruptible(init_backoff)
-            init_backoff = min(init_backoff + 5, MAX_RECONNECT_DELAY)
-
-    if not running:
-        log.info("Puente detenido antes de completar la conexion inicial.")
-        return
-
-    client = mqtt.Client(
-        mqtt.CallbackAPIVersion.VERSION2,
-        client_id=f"hikvision_isapi_{device_meta['serial_slug']}",
-    )
-    if MQTT_USER:
-        client.username_pw_set(MQTT_USER, MQTT_PASS)
-
-    # Ultima voluntad MQTT (LWT): marca offline si el contenedor cae inesperadamente
-    client.will_set(AVAIL_TOPIC, "offline", qos=1, retain=True)
-    client.on_connect = on_mqtt_connect
-    client.on_message = on_mqtt_message
-
-    log.info("Conectando al broker MQTT %s:%s...", MQTT_HOST, MQTT_PORT)
-    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
-    client.loop_start()
-
-    if RESYNC_INTERVAL_SEC > 0:
-        threading.Thread(target=run_periodic_resync, args=(client,), daemon=True).start()
-
+    # Al detener el complemento se cancela el puente, que se cierra de forma ordenada
+    bridge = asyncio.create_task(run_bridge())
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(signum, bridge.cancel)
     try:
-        # Sincronizacion inicial inmediata por AcsEvent antes de abrir subscribeEvent
-        sync_all_doors_safe(client, reason="arranque")
-        run_subscribe_loop(client)
-    finally:
-        publish_availability(client, False)
-        client.loop_stop()
-        client.disconnect()
+        await bridge
+    except asyncio.CancelledError:
         log.info("Puente detenido correctamente.")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

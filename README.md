@@ -47,7 +47,7 @@ Or manually in the Home Assistant UI:
 4. Install **Hikvision ISAPI Puertas MQTT**.
 5. Open the **Configuration** tab, set your intercom IP/credentials and MQTT broker details, and **Save**.
 6. Go back to **Info**, enable **Start on boot** and **Watchdog**, and click **Start**.
-7. Check the **Log** tab to confirm `Stream subscribeEvent activo (primer heartBeat recibido)` and MQTT Discovery publication.
+7. Check the **Log** tab to confirm `Stream subscribeEvent activo` and MQTT Discovery publication.
 
 ### Option B: Local Add-on
 
